@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 from hashlib import blake2b
 import json
@@ -23,7 +23,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from configs.esci import DEFAULT_CONFIG_PATH, EsciConfig, load_esci_config
+from configs.esci import DEFAULT_CONFIG_PATH, LOG_LEVELS, EsciConfig, load_esci_config
+from project_logging import LOGGER, ProgressLogger, configure_logging
 
 if TYPE_CHECKING:
     from datasets import DatasetDict
@@ -104,15 +105,17 @@ def product_serializer(config: EsciConfig) -> Callable[..., str]:
 
 
 def read_slates(batches: Iterable[pa.RecordBatch | pa.Table], config: EsciConfig,
-                *, inline_products: bool = False) -> dict[str, dict[tuple[str, int | str], Slate]]:
+                *, inline_products: bool = False,
+                total_rows: int | None = None) -> dict[str, dict[tuple[str, int | str], Slate]]:
     """Read Arrow batches into train and test dictionaries keyed by locale and ID.
 
     Keep rows for the configured locales and release flag. Both readers supply
     a ``split`` column. Set ``inline_products`` for the Hugging Face rows so
     product fields travel with each judgment. Normalize full label names to
     ESCI codes and accumulate every candidate, including queries whose rows
-    span multiple batches. Malformed rows or inconsistent query text for the
-    same locale, split, and ID raise ``ValueError``.
+    span multiple batches. ``total_rows`` is the input size before filtering
+    and is used for progress reporting. Malformed rows or inconsistent query
+    text for the same locale, split, and ID raise ``ValueError``.
     """
     slates = {"train": {}, "test": {}}
     columns = [*EXAMPLE_COLUMNS, "split"]
@@ -120,11 +123,15 @@ def read_slates(batches: Iterable[pa.RecordBatch | pa.Table], config: EsciConfig
         columns.extend(config.product_fields)
     locales = pa.array(list(config.split_rules))
     format_text = product_serializer(config)
+    progress = ProgressLogger("Reading ESCI judgments", "rows", total=total_rows,
+                              interval=config.progress_interval_seconds)
+    kept_rows = 0
     for batch in batches:
         # Filter in Arrow before converting rows to Python for slate assembly.
         in_locale = pc.is_in(batch["product_locale"], value_set=locales)
         in_release = pc.equal(pc.cast(batch[config.release_flag], pa.int64()), 1)
         rows = batch.filter(pc.and_(in_locale, in_release)).select(columns).to_pydict()
+        kept_rows += len(rows["query_id"])
         for locale, query_id, query, product_id, label, split, *attributes in zip(*(rows[name] for name in columns)):
             label = config.label_codes.get(label, label)
             if (split not in slates or query_id is None or not query
@@ -144,6 +151,10 @@ def read_slates(batches: Iterable[pa.RecordBatch | pa.Table], config: EsciConfig
             # IDs. Keep the text attached to the judgment that supplied it.
             product_text = (format_text(*attributes) or None) if attributes else None
             slate.candidates.append(Candidate(product_id, label, product_text))
+        progress.advance(batch.num_rows)
+    progress.finish()
+    LOGGER.info("Grouped %s judgments into %s source train queries and %s source test queries",
+                f"{kept_rows:,}", f"{len(slates['train']):,}", f"{len(slates['test']):,}")
     return slates
 
 
@@ -189,6 +200,7 @@ def choose_training_groups(slates: list[Slate], count: int, seed: int, locale: s
     # With too few single-ID groups, try every reachable total up to the quota.
     # Bit n tracks whether n IDs can be selected using the groups seen so far.
     # Record the first group that reached a total so we can recover the selection.
+    LOGGER.debug("Searching for an exact quota of %s queries for %s using whole text groups", count, locale)
     reachable = 1  # Bit zero represents the empty selection.
     mask = (1 << (count + 1)) - 1
     last_group: dict[int, str] = {}
@@ -224,6 +236,7 @@ def split_slates(slates: dict, config: EsciConfig, seed: int) -> tuple[dict, dic
     pairs held back per locale. Raise ``ValueError`` if the test pool is
     missing, a quota cannot be filled, or an overlap remains after assignment.
     """
+    LOGGER.info("Checking for test overlap and allocating query splits")
     official_train, official_test = slates["train"], slates["test"]
     # Check normalized text across markets because source training can otherwise
     # expose a query that will later appear in target-market evaluation.
@@ -267,6 +280,9 @@ def split_slates(slates: dict, config: EsciConfig, seed: int) -> tuple[dict, dic
             seen_texts.update(texts)
         if any(slate.normalized_query in test_texts for slate in eligible):
             raise ValueError(f"An official test query leaked into the {locale} training pools")
+        LOGGER.info("Allocated %s queries (%s train, %s %s, %s test, %s excluded for test overlap)",
+                    locale.upper(), f"{count:,}", f"{len(splits[locale][remainder]):,}", remainder,
+                    f"{len(test):,}", f"{len(held_back):,}")
     return splits, excluded
 
 
@@ -280,6 +296,8 @@ def load_product_text(products: pq.ParquetFile, splits: dict,
     count the missing metadata. If repeated catalog rows for the same key
     produce conflicting text, raise ``ValueError``.
     """
+    progress = ProgressLogger("Scanning Amazon product metadata", "rows", total=products.metadata.num_rows,
+                              interval=config.progress_interval_seconds)
     # Keep a key for every exported candidate. A missing row stays visible in
     # evaluation as a candidate with empty text and is counted in the manifest.
     catalog = {
@@ -303,6 +321,8 @@ def load_product_text(products: pq.ParquetFile, splits: dict,
             if catalog[key] is not None and catalog[key] != text:
                 raise ValueError(f"Conflicting product metadata for {locale}/{product_id}")
             catalog[key] = text
+        progress.advance(batch.num_rows)
+    progress.finish()
     return catalog
 
 
@@ -327,6 +347,9 @@ def write_slates(path: Path, slates: list[Slate], query_id_type: pa.DataType,
         ("products", pa.list_(pa.struct(fields))),
     ])
     counts = {"queries": len(slates), "pairs": 0, "pairs_missing_product_metadata": 0}
+    split_name = f"{path.parent.name}/{path.stem}"
+    progress = ProgressLogger(f"Writing {split_name}", "queries", total=len(slates),
+                              interval=config.progress_interval_seconds)
     batch = []
     with pq.ParquetWriter(path, schema, compression=config.compression) as writer:
         for slate in sorted(slates, key=lambda slate: slate.query_id):
@@ -343,9 +366,15 @@ def write_slates(path: Path, slates: list[Slate], query_id_type: pa.DataType,
                           "query": slate.query, "products": products})
             if len(batch) == config.write_batch_size:
                 writer.write_table(pa.Table.from_pylist(batch, schema=schema))
+                progress.advance(len(batch))
                 batch.clear()
         if batch:
             writer.write_table(pa.Table.from_pylist(batch, schema=schema))
+            progress.advance(len(batch))
+    progress.finish()
+    if counts["pairs_missing_product_metadata"]:
+        LOGGER.warning("%s has %s candidate pairs with missing product metadata", split_name,
+                       f"{counts['pairs_missing_product_metadata']:,}")
     return counts
 
 
@@ -371,6 +400,7 @@ def publish_splits(output_dir: Path, splits: dict, excluded: dict, query_id_type
         "splits": {},
     }
     output_dir.parent.mkdir(parents=True, exist_ok=True)
+    LOGGER.info("Staging Parquet splits for %s", output_dir)
     # Stage on the same filesystem as the destination so a failed write leaves
     # no partial published dataset and completed files can be moved together.
     with TemporaryDirectory(prefix=".esci-", dir=output_dir.parent) as temp_dir:
@@ -383,7 +413,9 @@ def publish_splits(output_dir: Path, splits: dict, excluded: dict, query_id_type
                 for split, group in groups.items()
             }
         (staging / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        LOGGER.info("Publishing completed output to %s", output_dir)
         staging.rename(output_dir)
+    LOGGER.info("Published ESCI dataset and manifest at %s", output_dir)
     return manifest
 
 
@@ -406,6 +438,7 @@ def process_esci(raw_dir: Path | None = None, output_dir: Path | None = None,
     Example: ``process_esci(Path("raw_esci"), Path("processed_esci"), seed=42)``.
     """
     config = config or load_esci_config()
+    configure_logging(config.log_level)
     raw_dir = config.raw_dir if raw_dir is None else Path(raw_dir)
     output_dir = config.output_dir if output_dir is None else Path(output_dir)
     seed = config.seed if seed is None else seed
@@ -416,11 +449,14 @@ def process_esci(raw_dir: Path | None = None, output_dir: Path | None = None,
     else:
         raise FileNotFoundError(f"Expected {config.examples_file} and {config.products_file} under {raw_dir}")
 
+    LOGGER.info("Processing %s release %s from %s (seed %s)", config.raw_dataset_id, config.release, folder, seed)
     with pq.ParquetFile(folder / config.examples_file) as examples:
         query_id_type = examples.schema_arrow.field("query_id").type
         batches = examples.iter_batches(columns=[*EXAMPLE_COLUMNS, "split", config.release_flag],
                                         batch_size=config.read_batch_size)
-        splits, excluded = split_slates(read_slates(batches, config), config, seed)
+        splits, excluded = split_slates(
+            read_slates(batches, config, total_rows=examples.metadata.num_rows), config, seed,
+        )
     with pq.ParquetFile(folder / config.products_file) as products:
         catalog = load_product_text(products, splits, config)
     return publish_splits(output_dir, splits, excluded, query_id_type, config,
@@ -437,6 +473,7 @@ def iter_hf_batches(dataset: DatasetDict, config: EsciConfig) -> Iterable[pa.Tab
     columns = [*EXAMPLE_COLUMNS, config.release_flag, *config.product_fields]
     for split in ("train", "test"):
         table = dataset[split].select_columns(columns).with_format("arrow")
+        LOGGER.info("Reading %s source %s split (%s rows)", config.hf_dataset_id, split, f"{table.num_rows:,}")
         for batch in table.iter(batch_size=config.read_batch_size):
             yield batch.append_column("split", pa.repeat(split, batch.num_rows))
 
@@ -454,14 +491,19 @@ def process_hf_esci(dataset: DatasetDict, output_dir: Path | None = None,
     ``esci`` is the DatasetDict already loaded in the notebook.
     """
     config = config or load_esci_config()
+    configure_logging(config.log_level)
     output_dir = config.output_dir if output_dir is None else Path(output_dir)
     seed = config.seed if seed is None else seed
     check_output_dir(output_dir)
     if not {"train", "test"}.issubset(dataset):
         raise ValueError(f"Pass the full {config.hf_dataset_id} DatasetDict with train and test splits.")
     query_id_type = dataset["train"].features.arrow_schema.field("query_id").type
-    slates = read_slates(iter_hf_batches(dataset, config), config, inline_products=True)
-    splits, excluded = split_slates(slates, config, seed)
+    total_rows = dataset["train"].num_rows + dataset["test"].num_rows
+    LOGGER.info("Processing %s release %s (seed %s)", config.hf_dataset_id, config.release, seed)
+    batches = iter_hf_batches(dataset, config)
+    splits, excluded = split_slates(
+        read_slates(batches, config, inline_products=True, total_rows=total_rows), config, seed,
+    )
     return publish_splits(output_dir, splits, excluded, query_id_type, config,
                           source=config.hf_dataset_id, seed=seed)
 
@@ -484,9 +526,14 @@ def main() -> None:
                         help="Raw files, a saved DatasetDict, or a Hugging Face datasets cache directory")
     parser.add_argument("--output-dir", type=Path, help="New directory for the output splits")
     parser.add_argument("--seed", type=int, help="Override the configured query assignment seed")
+    parser.add_argument("--log-level", type=str.upper, choices=LOG_LEVELS,
+                        help="Override the configured console log level")
     args = parser.parse_args()
 
     config = load_esci_config(args.config)
+    if args.log_level is not None:
+        config = replace(config, log_level=args.log_level)
+    configure_logging(config.log_level)
     source = args.source or config.default_source
     raw_dir = args.raw_dir if args.raw_dir is not None else config.raw_dir
     output_dir = args.output_dir if args.output_dir is not None else config.output_dir
@@ -497,8 +544,10 @@ def main() -> None:
         # Reuse a DatasetDict saved in Drive, or use the given directory as the
         # datasets cache when loading the configured Hub release.
         if (raw_dir / "dataset_dict.json").is_file():
+            LOGGER.info("Loading saved %s dataset from %s", config.hf_dataset_id, raw_dir)
             dataset = load_from_disk(str(raw_dir))
         else:
+            LOGGER.info("Loading %s with datasets cache at %s", config.hf_dataset_id, raw_dir)
             dataset = load_dataset(config.hf_dataset_id, cache_dir=str(raw_dir))
         manifest = process_hf_esci(dataset, output_dir, seed=args.seed, config=config)
     else:

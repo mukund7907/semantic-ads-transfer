@@ -2,10 +2,14 @@
 
 from dataclasses import dataclass
 import json
+from math import isfinite
 from pathlib import Path
 
 
 DEFAULT_CONFIG_PATH = Path(__file__).with_suffix(".json")
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+DEFAULT_LOG_LEVEL = "INFO"
+DEFAULT_PROGRESS_INTERVAL_SECONDS = 10
 
 
 @dataclass(frozen=True)
@@ -70,7 +74,7 @@ class EsciConfig:
     """Hold the parsed settings consumed by both ESCI input paths.
 
     The settings cover input and output locations, release filtering, market
-    rules, label mappings, gains, product text fields, and batch I/O. The order
+    rules, label mappings, gains, product text fields, batch I/O, and logging. The order
     of ``product_fields`` sets the order of fields in serialized text. Entry
     points can override configured paths and the seed for a single run.
     """
@@ -94,6 +98,8 @@ class EsciConfig:
     write_batch_size: int
     product_text_cache_size: int
     compression: str
+    log_level: str = DEFAULT_LOG_LEVEL
+    progress_interval_seconds: float = DEFAULT_PROGRESS_INTERVAL_SECONDS
 
 
 def load_esci_config(path: Path = DEFAULT_CONFIG_PATH) -> EsciConfig:
@@ -128,6 +134,15 @@ def load_esci_config(path: Path = DEFAULT_CONFIG_PATH) -> EsciConfig:
         if type(io[name]) is not int or io[name] < minimum:
             raise ValueError(f"{name} must be an integer of at least {minimum}.")
 
+    # Older run configs can omit logging and use the standard console settings.
+    logging_settings = config.get("logging", {})
+    log_level = logging_settings.get("level", DEFAULT_LOG_LEVEL)
+    interval = logging_settings.get("progress_interval_seconds", DEFAULT_PROGRESS_INTERVAL_SECONDS)
+    if log_level not in LOG_LEVELS:
+        raise ValueError(f"logging.level must be one of {', '.join(LOG_LEVELS)}.")
+    if type(interval) not in (int, float) or not isfinite(interval) or interval <= 0:
+        raise ValueError("logging.progress_interval_seconds must be a positive number.")
+
     return EsciConfig(
         raw_dir=Path(paths["raw_dir"]), output_dir=Path(paths["output_dir"]),
         default_source=inputs["default_source"], raw_dataset_id=inputs["raw_dataset_id"],
@@ -135,5 +150,6 @@ def load_esci_config(path: Path = DEFAULT_CONFIG_PATH) -> EsciConfig:
         examples_file=inputs["examples_file"], products_file=inputs["products_file"],
         release=release["name"], release_flag=release["flag_column"], seed=splits["seed"],
         split_rules={locale: SplitRule(**rule) for locale, rule in splits["locales"].items()},
-        label_codes=label_codes, gains=gains, product_fields=fields, **io,
+        label_codes=label_codes, gains=gains, product_fields=fields,
+        log_level=log_level, progress_interval_seconds=interval, **io,
     )
