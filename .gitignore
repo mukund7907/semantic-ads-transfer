@@ -1,0 +1,22 @@
+# Local Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Notebook checkpoints and macOS metadata
+.ipynb_checkpoints/
+.DS_Store
+
+# Local environment settings
+.env
+.env.*
+!.env.example
+
+# Raw and generated ESCI data
+amazon_esci/
+amazon_esci_processed/
+shopping_queries_dataset/
+*.parquet
+*.arrow
